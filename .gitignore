@@ -1,0 +1,33 @@
+# 密钥与本地数据，一律不进仓库
+config.json
+desktop/config.json
+
+subtitle_config.json
+desktop/subtitle_config.json
+*.db
+*.db-wal
+*.db-shm
+dub_cache/
+
+# 打包产物
+build/
+dist/
+*.spec
+*.exe
+*.apk
+
+# Android
+android/local.properties
+android/.gradle/
+android/.kotlin/
+android/app/build/
+android/build/
+*.iml
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log

@@ -1,0 +1,7 @@
+# 桌面版（Windows）运行依赖
+numpy>=1.24
+pillow>=10.0
+mss>=9.0
+rapidocr-onnxruntime>=1.3
+edge-tts>=6.1          # 缅语配音，可选（不用配音可去掉）
+miniaudio>=1.59        # 播放 edge-tts 生成的 mp3，可选
