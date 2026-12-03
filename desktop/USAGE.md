@@ -1,10 +1,13 @@
-豆包·屏幕字幕实时翻译（中→缅 / 英→缅）  ZhMySubtitle.exe
-=====================================================
+# 实时字幕翻译浮窗（中/英 → 缅）· 使用说明
+
+> 源码运行：`pip install -r requirements.txt` → 把 `config.example.json` 复制成 `config.json` 并填入 api_key → `python subtitle_translate.py`。
+> 打包运行：双击程序目录里的 `ZhMySubtitle.exe`（不是 `_internal` 文件夹）。
 
 一、启动
   双击本文件夹里的 ZhMySubtitle.exe（不是 _internal 文件夹）。
   首次启动稍慢（加载 OCR 模型），之后几秒出窗口。
   程序会沿用上次框好的区域，启动后自动试识别一次、然后自己开始翻译，不用再点任何按钮。
+
 
 一、五 主控窗口的「置顶」按钮
   - 右上角有「置顶：开 / 置顶：关」，点一下就切换主控窗口是否盖在别的窗口上面。
