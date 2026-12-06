@@ -542,7 +542,8 @@ class Selector(tk.Toplevel):
 
 # ---------------------------------------------------------------- 区域边框
 REGION_BLUE = "#4dabf7"
-REGION_LINE = 1            # 可见线宽（1px，最细的一条线）
+REGION_LINE = 1            # 可见线宽（1px，已经是最细的一像素）
+REGION_LINE_ALPHA = 0.45   # 线的透明度：1.0 最实，越小越淡（再细只能靠淡）
 REGION_HIT = 10            # 不可见抓取带宽度：线很细，但好按
 REGION_CORNER = 22         # 离四角多近算"角"（角 = 同时改宽高）
 
@@ -566,7 +567,7 @@ class RegionFrame:
         self._line = {}
         self._grab = {}
         for role in ("top", "bottom", "left", "right"):
-            line = self._win(REGION_BLUE, 1.0)
+            line = self._win(REGION_BLUE, REGION_LINE_ALPHA)
             grab = self._win("#000000", 0.02, cursor=self._role_cursor(role, None))
             grab.bind("<ButtonPress-1>", lambda e, r=role: self._press(e, r))
             grab.bind("<B1-Motion>", self._motion)
@@ -2089,6 +2090,7 @@ if __name__ == "__main__":
             w("EXC:\n" + traceback.format_exc())
         sys.exit(0)
     App().run()
+
 
 
 
