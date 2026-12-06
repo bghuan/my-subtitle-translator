@@ -544,15 +544,17 @@ class Selector(tk.Toplevel):
 REGION_BLUE = "#4dabf7"
 REGION_LINE = 2            # 可见线宽（很细）
 REGION_HIT = 10            # 不可见抓取带宽度：线很细，但好按
-REGION_CORNER = 22         # 离四角多近算"缩放"
+REGION_CORNER = 22         # 离四角多近算"角"（角 = 同时改宽高）
 
 
 class RegionFrame:
-    """给框选区域画一圈很细的淡蓝线（2px），四角不再放大块。
+    """给框选区域画一圈淡蓝细线（2px），拖拽分区跟安卓截图裁剪一样：
 
-    * 拖线的中段 = 整块平移
-    * 拖靠近四角的地方（两端 22px 内）= 缩放（最小 160×40）
-    * 线只有 2px 宽，但抓取带 10px（接近透明），不用瞄得很准；线以外完全点穿
+    * 拖区域内部（线里面那块）= 整块平移
+    * 拖某一条边（上下左右任意一条线）= 只改这条边的位置（拉宽/拉高/挪边）
+    * 拖四角（两端 22px 内）= 同时改宽和高
+    线只有 2px 宽，抓取带 10px（接近透明），不用瞄得很准。
+    注意：边框开着时，区域内部也被抓来拖，点视频要点到区域外面，或者把"区域边框"关掉。
     """
 
     def __init__(self, master, on_commit=None):
@@ -565,24 +567,39 @@ class RegionFrame:
         self._grab = {}
         for role in ("top", "bottom", "left", "right"):
             line = self._win(REGION_BLUE, 1.0)
-            grab = self._win("#000000", 0.02)
+            grab = self._win("#000000", 0.02, cursor=self._role_cursor(role, None))
             grab.bind("<ButtonPress-1>", lambda e, r=role: self._press(e, r))
             grab.bind("<B1-Motion>", self._motion)
             grab.bind("<ButtonRelease-1>", self._release)
+            grab.bind("<Motion>", lambda e, r=role: self._hover(e, r))
             self._line[role] = line
             self._grab[role] = grab
+        # 区域内部：按住就整块搬（层在四边之下，边和角优先）
+        self._inside = self._win("#000000", 0.02, cursor="fleur")
+        self._inside.bind("<ButtonPress-1>", lambda e: self._press(e, "inside"))
+        self._inside.bind("<B1-Motion>", self._motion)
+        self._inside.bind("<ButtonRelease-1>", self._release)
         self.hide()
 
-    def _win(self, color, alpha):
+    def _win(self, color, alpha, cursor="fleur"):
         w = tk.Toplevel(self.master)
         w.overrideredirect(True)
-        w.configure(bg=color, bd=0, highlightthickness=0, cursor="fleur")
+        w.configure(bg=color, bd=0, highlightthickness=0, cursor=cursor)
         for opt, val in (("-topmost", True), ("-toolwindow", True), ("-alpha", alpha)):
             try:
                 w.attributes(opt, val)
             except Exception:
                 pass
         return w
+
+    @staticmethod
+    def _role_cursor(role, corner):
+        """光标按位置变：角给斜箭头，边给双箭头，内部给四向移动"""
+        if corner:
+            return {"nw": "top_left_corner", "ne": "top_right_corner",
+                    "sw": "bottom_left_corner", "se": "bottom_right_corner"}.get(corner, "fleur")
+        return {"top": "size_ns", "bottom": "size_ns",
+                "left": "size_we", "right": "size_we"}.get(role, "fleur")
 
     # ---- 显示
     def set_region(self, region, show=True):
@@ -597,7 +614,10 @@ class RegionFrame:
 
     def hide(self):
         self._vis = False
-        for win in list(self._line.values()) + list(self._grab.values()):
+        for win in (list(self._line.values()) + list(self._grab.values())
+                    + [getattr(self, "_inside", None)]):
+            if win is None:
+                continue
             try:
                 win.withdraw()
             except Exception:
@@ -620,6 +640,8 @@ class RegionFrame:
             "left": (x - ht // 2, y, ht, h),
             "right": (x + w - ht // 2, y, ht, h),
         }
+        # 内部整块拖拽区：缩进半个抓取带，把四条边让出来
+        inside_box = (x + ht // 2, y + ht // 2, w - ht, h - ht)
         for role in ("top", "bottom", "left", "right"):
             for win, box in ((self._line[role], line_boxes[role]),
                              (self._grab[role], grab_boxes[role])):
@@ -628,16 +650,25 @@ class RegionFrame:
                     if self._vis:
                         win.geometry("%dx%d+%d+%d" % (max(1, bw), max(1, bh), bx, by))
                         win.deiconify()
-                        if win is self._grab[role]:
-                            win.lift()
                     else:
                         win.withdraw()
                 except Exception:
                     pass
+        try:
+            if self._vis:
+                bx, by, bw, bh = (int(v) for v in inside_box)
+                self._inside.geometry("%dx%d+%d+%d" % (max(1, bw), max(1, bh), bx, by))
+                self._inside.deiconify()
+                for role in ("top", "bottom", "left", "right"):
+                    self._grab[role].lift()     # 边和角压在内部之上
+            else:
+                self._inside.withdraw()
+        except Exception:
+            pass
 
     # ---- 拖动
     def _corner_at(self, e, role):
-        """按下的位置离哪个角近，就归哪个角缩放；否则算平移"""
+        """按下的位置离哪个角近就归哪个角，否则算这一条边"""
         x, y, w, h = self.rect
         if role in ("top", "bottom"):
             pre = "n" if role == "top" else "s"
@@ -645,40 +676,52 @@ class RegionFrame:
                 return pre + "w"
             if x + w - e.x_root <= REGION_CORNER:
                 return pre + "e"
-            return None
+            return pre
         pre = "w" if role == "left" else "e"
         if e.y_root - y <= REGION_CORNER:
             return "n" + pre
         if y + h - e.y_root <= REGION_CORNER:
             return "s" + pre
-        return None
+        return pre
+
+    def _hover(self, e, role):
+        """鼠标在线上移动时按位置换光标，角/边一眼能看出来"""
+        if not self.rect:
+            return
+        corner = self._corner_at(e, role)
+        is_corner = corner in ("nw", "ne", "sw", "se")
+        try:
+            self._grab[role].configure(cursor=self._role_cursor(role, corner if is_corner else None))
+        except Exception:
+            pass
 
     def _press(self, e, role):
-        if self.rect:
-            self._drag = (role, self._corner_at(e, role),
-                          e.x_root, e.y_root, list(self.rect))
+        if not self.rect:
+            return
+        mode = "move" if role == "inside" else self._corner_at(e, role)
+        self._drag = (mode, e.x_root, e.y_root, list(self.rect))
 
     def _motion(self, e):
         if not self._drag:
             return
-        role, corner, sx, sy, r0 = self._drag
+        mode, sx, sy, r0 = self._drag
         dx, dy = e.x_root - sx, e.y_root - sy
         x, y, w, h = r0
         right, bottom = x + w, y + h
-        if not corner:
+        mnw, mnh = 160, 40
+        if mode == "move":
             sw = self.master.winfo_screenwidth()
             sh = self.master.winfo_screenheight()
             x = max(-w + 100, min(sw - 100, x + dx))
             y = max(-h + 40, min(sh - 40, y + dy))
         else:
-            mnw, mnh = 160, 40
-            if "w" in corner:
+            if "w" in mode:
                 x = min(right - mnw, x + dx)
-            if "e" in corner:
+            if "e" in mode:
                 right = max(x + mnw, right + dx)
-            if "n" in corner:
+            if "n" in mode:
                 y = min(bottom - mnh, y + dy)
-            if "s" in corner:
+            if "s" in mode:
                 bottom = max(y + mnh, bottom + dy)
             w, h = right - x, bottom - y
         self.rect = [int(x), int(y), int(max(1, w)), int(max(1, h))]
