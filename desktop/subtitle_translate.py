@@ -103,7 +103,8 @@ DEFAULTS = {
     "settle_cap": 1.2,         # 最多等这句"定下来"多久，到点照样翻，绝不死等
     "grow_hold": 0.5,          # 这句话还在"长"（每次都比上次多几个字）时，安静这么久才翻
     "same_ratio": 0.88,        # 长句(≥10字)容忍 OCR 抖动的相似度阈值，达到就不再重翻
-    "frame_on": True,          # 屏幕上给框选区域画一圈淡蓝边框（可拖可缩放）
+    "frame_on": True,          # 屏幕上给框选区域画一圈淡蓝细线（可拖可缩放）
+    "start_min": True,         # 启动后自动最小化到任务栏，屏幕上只留细线框和字幕条
     "topmost": True,           # 主控窗口是否置顶（按钮可切换，字幕条始终置顶）
     "layout_v": 3,             # 布局版本号，升级时用于作废旧位置
     "poll_fps": 12,            # 有字幕变动时的抓屏频率
@@ -1271,7 +1272,7 @@ class App:
                 pass
         self.root = tk.Tk()
         self.root.title("字幕实时翻译 · 中→缅")
-        self.root.geometry("420x360+40+40")
+        self.root.geometry("470x430+40+40")
         self.root.configure(bg="#14181f")
         self.root.attributes("-topmost", bool(CFG.get("topmost", True)))
 
@@ -1304,6 +1305,8 @@ class App:
         if CFG["region"] and API_KEY:
             self.logline("沿用上次框选区域 %s，自动识别并开始翻译…" % (CFG["region"],))
             self.root.after(700, self._auto_boot)
+        if CFG.get("start_min", True):
+            self.root.after(1200, self._start_minimized)   # 起来就缩到任务栏
 
     def _build_ui(self):
         bg, fg = "#14181f", "#e6edf3"
@@ -1332,19 +1335,40 @@ class App:
         tk.Button(row2, text="字号+", command=lambda: self.zoom(2), width=7).pack(side="left", padx=6)
         tk.Button(row2, text="字号-", command=lambda: self.zoom(-2), width=7).pack(side="left",
                                                                                  padx=(6, 0))
-        self.btn_frame = tk.Button(row2, text=self._frame_label(), command=self.toggle_frame,
-                                   width=8)
-        self.btn_frame.pack(side="left", padx=6)
-        self.btn_top = tk.Button(row2, text=self._topmost_label(), command=self.toggle_topmost,
-                                 width=8)
-        self.btn_top.pack(side="right")
+
+        # 所有布尔开关都做成勾选框：点一下立刻生效，并写进 subtitle_config.json
+        self._sw_vars, self._sw_labels = {}, {}
+        sw = tk.Frame(self.root, bg=bg)
+        sw.pack(fill="x", padx=12, pady=(6, 0))
+        self._switches = [
+            ("text_color_auto", "字色自动"),
+            ("hover_plate", "悬浮底板"),
+            ("prefer_english", "优先英文"),
+            ("tm_enabled", "本地库"),
+            ("dub", "配音"),
+            ("cpu_priority", "让路性能"),
+            ("frame_on", "区域边框"),
+            ("topmost", "窗口置顶"),
+            ("start_min", "启动最小化"),
+            ("display_above", "自动贴上方"),
+        ]
+        for i, (key, text) in enumerate(self._switches):
+            var = tk.BooleanVar(value=bool(CFG.get(key, False)))
+            cb = tk.Checkbutton(sw, text=text, variable=var, command=lambda k=key: self._toggle_cfg(k),
+                                bg=bg, fg="#c9d1d9", selectcolor="#232a35",
+                                activebackground=bg, activeforeground="#ffffff",
+                                bd=0, highlightthickness=0, padx=0, pady=0,
+                                font=("Microsoft YaHei", 9), anchor="w")
+            cb.grid(row=i // 5, column=i % 5, sticky="w", padx=(0, 10), pady=1)
+            self._sw_vars[key] = var
+            self._sw_labels[key] = text
 
         self.status = tk.Label(self.root, text="就绪", bg="#0e1116", fg="#8b949e",
                                font=("Consolas", 9), justify="left", anchor="w",
-                               wraplength=390, height=2)
+                               wraplength=430, height=2)
         self.status.pack(fill="x", padx=12, pady=(8, 2))
 
-        self.log = tk.Text(self.root, height=7, bg="#0e1116", fg="#9da7b3", font=("Consolas", 9),
+        self.log = tk.Text(self.root, height=6, bg="#0e1116", fg="#9da7b3", font=("Consolas", 9),
                            bd=0, highlightthickness=0, wrap="word", state="disabled")
         self.log.pack(fill="both", expand=True, padx=12, pady=(4, 12))
         self._hb_spin = 0
@@ -1356,31 +1380,73 @@ class App:
         return "置顶：开" if CFG.get("topmost", True) else "置顶：关"
 
     def toggle_topmost(self):
-        """主控窗口置顶开关；字幕条本身永远置顶，不受这个开关影响"""
-        on = not bool(CFG.get("topmost", True))
-        CFG["topmost"] = on
-        try:
-            self.root.attributes("-topmost", on)
-        except Exception:
-            pass
-        self.btn_top.configure(text=self._topmost_label())
-        save_cfg()
-        self.logline("主控窗口%s（字幕条仍然始终置顶）" % ("置顶" if on else "取消置顶"))
+        """主控窗口置顶开关（勾选框也可以切）；字幕条本身永远置顶"""
+        if "topmost" in self._sw_vars:
+            self._sw_vars["topmost"].set(not bool(CFG.get("topmost", True)))
+            self._toggle_cfg("topmost")
+        else:
+            CFG["topmost"] = not bool(CFG.get("topmost", True))
+            try:
+                self.root.attributes("-topmost", CFG["topmost"])
+            except Exception:
+                pass
+            save_cfg()
 
     def _frame_label(self):
         return "边框：开" if CFG.get("frame_on", True) else "边框：关"
 
     def toggle_frame(self):
-        """屏幕上的淡蓝区域边框显示/隐藏；拖边框移动、拖四角缩放"""
-        on = not bool(CFG.get("frame_on", True))
-        CFG["frame_on"] = on
-        save_cfg()
-        if on:
-            self.frame_border.set_region(CFG["region"], show=True)
+        """屏幕上的淡蓝细线显示/隐藏（勾选框也可以切）"""
+        if "frame_on" in self._sw_vars:
+            self._sw_vars["frame_on"].set(not bool(CFG.get("frame_on", True)))
+            self._toggle_cfg("frame_on")
         else:
-            self.frame_border.hide()
-        self.btn_frame.configure(text=self._frame_label())
-        self.logline("区域边框%s（拖边框=移动，拖四角=缩放）" % ("已显示" if on else "已隐藏"))
+            on = not bool(CFG.get("frame_on", True))
+            CFG["frame_on"] = on
+            save_cfg()
+            self.frame_border.set_region(CFG["region"], show=True) if on else self.frame_border.hide()
+
+    def _toggle_cfg(self, key):
+        """勾选框 → 配置：改完立刻生效并落盘（不用重启）"""
+        val = bool(self._sw_vars[key].get())
+        CFG[key] = val
+        save_cfg()
+        if key == "dub":
+            if val and not self.dubber:
+                self.dubber = Dubber(on_log=lambda s: self.ui_q.put(("log", s)))
+            elif not val and self.dubber:
+                try:
+                    self.dubber.stop()
+                except Exception:
+                    pass
+                self.dubber = None
+        elif key == "tm_enabled":
+            self.translator.memo = (Memo(os.path.join(HERE, CFG.get("tm_db") or "tm.db"))
+                                    if val else None)
+        elif key == "cpu_priority":
+            try:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.GetCurrentProcess.restype = ctypes.c_void_p
+                k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+                k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00004000 if val else 0x00000020)
+            except Exception:
+                pass
+        elif key == "frame_on":
+            if val:
+                self.frame_border.set_region(CFG["region"], show=True)
+            else:
+                self.frame_border.hide()
+        elif key == "topmost":
+            try:
+                self.root.attributes("-topmost", val)
+            except Exception:
+                pass
+        elif key in ("text_color_auto", "hover_plate", "display_above"):
+            self.overlay.apply_style()
+            if self.last_mt:
+                self.overlay.clear()
+                self.overlay.set_text(self.last_mt, self.last_text)
+        self.logline("%s：%s" % (self._sw_labels.get(key, key), "开" if val else "关"))
 
     def _frame_commit(self, region):
         """拖完边框松手：记住新区域；正在跑就按新区域继续，不中断翻译"""
@@ -1867,6 +1933,21 @@ class App:
         self.overlay.hide()
         self.status.configure(text="等待字幕…")
 
+    def _start_minimized(self):
+        """启动后自动收进任务栏：屏幕上只留细线框和字幕条，点任务栏图标才出面板"""
+        try:
+            self.root.iconify()
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        try:                                    # iconify 偶尔被置顶属性顶掉，直接叫系统最小化
+            u = ctypes.windll.user32
+            hwnd = ctypes.c_void_p(u.GetAncestor(ctypes.c_void_p(self.root.winfo_id()), 2))
+            if hwnd.value and not u.IsIconic(hwnd):
+                u.ShowWindow(hwnd, 6)           # SW_MINIMIZE
+        except Exception:
+            pass
+
     def run(self):
         self.root.mainloop()
 
@@ -1965,4 +2046,5 @@ if __name__ == "__main__":
             w("EXC:\n" + traceback.format_exc())
         sys.exit(0)
     App().run()
+
 
