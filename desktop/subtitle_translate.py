@@ -554,16 +554,21 @@ class RegionFrame:
     * 拖区域内部（线里面那块）= 整块平移
     * 拖某一条边（上下左右任意一条线）= 只改这条边的位置（拉宽/拉高/挪边）
     * 拖四角（两端 22px 内）= 同时改宽和高
-    线只有 1px 宽，抓取带还是 10px（接近透明），细但好按。
-    注意：边框开着时，区域内部也被抓来拖，点视频要点到区域外面，或者把"区域边框"关掉。
+    线只有 1px 宽，抓取带 10px（接近透明），不用瞄得很准。
+    拖动时只搬必须搬的那几个窗口、不重复 raise，并通知主程序暂停抓屏识别，
+    所以鼠标是跟手的。
     """
 
-    def __init__(self, master, on_commit=None):
+    def __init__(self, master, on_commit=None, on_drag=None):
         self.master = master
         self.on_commit = on_commit
+        self.on_drag = on_drag
         self.rect = None
         self._vis = False
         self._drag = None
+        self._job = None                    # 合并鼠标事件的定时器
+        self._pend = None
+        self._mapped = {}
         self._line = {}
         self._grab = {}
         for role in ("top", "bottom", "left", "right"):
@@ -602,27 +607,58 @@ class RegionFrame:
         return {"top": "size_ns", "bottom": "size_ns",
                 "left": "size_we", "right": "size_we"}.get(role, "fleur")
 
+    def _all_wins(self):
+        return list(self._line.values()) + list(self._grab.values()) + [self._inside]
+
     # ---- 显示
     def set_region(self, region, show=True):
         self.rect = [int(v) for v in region] if region else None
         self._vis = bool(show and self.rect)
         self._layout()
+        if self._vis:
+            self._stack()
 
     def show(self):
         if self.rect:
             self._vis = True
             self._layout()
+            self._stack()
 
     def hide(self):
         self._vis = False
-        for win in (list(self._line.values()) + list(self._grab.values())
-                    + [getattr(self, "_inside", None)]):
-            if win is None:
-                continue
+        for win in self._all_wins():
+            self._unplace(win)
+
+    def _stack(self):
+        """只在这里抬层级：内部在最下，抓取带居中，蓝线最上"""
+        try:
+            for role in ("top", "bottom", "left", "right"):
+                self._grab[role].lift()
+            for role in ("top", "bottom", "left", "right"):
+                self._line[role].lift()
+        except Exception:
+            pass
+
+    def _place(self, win, box):
+        bx, by, bw, bh = (int(v) for v in box)
+        g = "%dx%d+%d+%d" % (max(1, bw), max(1, bh), bx, by)
+        try:
+            if not self._mapped.get(win):
+                win.geometry(g)
+                win.deiconify()
+                self._mapped[win] = True
+            else:
+                win.geometry(g)
+        except Exception:
+            pass
+
+    def _unplace(self, win):
+        if self._mapped.get(win):
             try:
                 win.withdraw()
             except Exception:
                 pass
+            self._mapped[win] = False
 
     def _layout(self):
         if not self.rect:
@@ -641,31 +677,25 @@ class RegionFrame:
             "left": (x - ht // 2, y, ht, h),
             "right": (x + w - ht // 2, y, ht, h),
         }
-        # 内部整块拖拽区：缩进半个抓取带，把四条边让出来
         inside_box = (x + ht // 2, y + ht // 2, w - ht, h - ht)
+        pressed = self._drag[0] if self._drag else None
         for role in ("top", "bottom", "left", "right"):
-            for win, box in ((self._line[role], line_boxes[role]),
-                             (self._grab[role], grab_boxes[role])):
-                bx, by, bw, bh = (int(v) for v in box)
-                try:
-                    if self._vis:
-                        win.geometry("%dx%d+%d+%d" % (max(1, bw), max(1, bh), bx, by))
-                        win.deiconify()
-                    else:
-                        win.withdraw()
-                except Exception:
-                    pass
-        try:
-            if self._vis:
-                bx, by, bw, bh = (int(v) for v in inside_box)
-                self._inside.geometry("%dx%d+%d+%d" % (max(1, bw), max(1, bh), bx, by))
-                self._inside.deiconify()
-                for role in ("top", "bottom", "left", "right"):
-                    self._grab[role].lift()     # 边和角压在内部之上
+            if not self._vis:
+                self._unplace(self._line[role])
+                self._unplace(self._grab[role])
+                continue
+            self._place(self._line[role], line_boxes[role])
+            # 拖动中只留被按住的那一条抓取带，其它窗口不搬：窗口越少越跟手
+            if pressed and role != pressed:
+                self._unplace(self._grab[role])
             else:
-                self._inside.withdraw()
-        except Exception:
-            pass
+                self._place(self._grab[role], grab_boxes[role])
+        if not self._vis:
+            self._unplace(self._inside)
+        elif pressed and pressed != "inside":
+            self._unplace(self._inside)
+        else:
+            self._place(self._inside, inside_box)
 
     # ---- 拖动
     def _corner_at(self, e, role):
@@ -700,13 +730,27 @@ class RegionFrame:
         if not self.rect:
             return
         mode = "move" if role == "inside" else self._corner_at(e, role)
-        self._drag = (mode, e.x_root, e.y_root, list(self.rect))
+        self._drag = (role, mode, e.x_root, e.y_root, list(self.rect))
+        self._layout()                      # 收起这次用不上的窗口
+        if self.on_drag:
+            self.on_drag(True)
 
     def _motion(self, e):
+        """鼠标事件可能一秒上千个，先记下最新位置，合并成每 6ms 搬一次，
+        不然窗口排队搬不完，手就发飘"""
         if not self._drag:
             return
-        mode, sx, sy, r0 = self._drag
-        dx, dy = e.x_root - sx, e.y_root - sy
+        self._pend = (e.x_root, e.y_root)
+        if not self._job:
+            self._job = self.master.after(6, self._apply)
+
+    def _apply(self):
+        self._job = None
+        if not self._drag or not self._pend:
+            return
+        role, mode, sx, sy, r0 = self._drag
+        ex, ey = self._pend
+        dx, dy = ex - sx, ey - sy
         x, y, w, h = r0
         right, bottom = x + w, y + h
         mnw, mnh = 160, 40
@@ -731,9 +775,22 @@ class RegionFrame:
     def _release(self, e):
         if not self._drag:
             return
+        self._pend = (e.x_root, e.y_root)
+        self._apply()                       # 把最后一小段也补上，松手不跳
+        if self._job:
+            try:
+                self.master.after_cancel(self._job)
+            except Exception:
+                pass
+            self._job = None
+        self._pend = None
         self._drag = None
+        self._layout()                      # 把刚才收起的窗口都摆回来
+        self._stack()
         if self.on_commit and self.rect:
             self.on_commit(list(self.rect))
+        if self.on_drag:
+            self.on_drag(False)
 
 
 # ---------------------------------------------------------------- 悬浮字幕
@@ -1322,7 +1379,8 @@ class App:
 
         self.translator = Translator()
         self.overlay = Overlay(self.root)
-        self.frame_border = RegionFrame(self.root, self._frame_commit)
+        self._drag_pause = False          # 拖边框期间暂停抓屏识别
+        self.frame_border = RegionFrame(self.root, self._frame_commit, on_drag=self._frame_drag)
         self._region_ver = 0
         self.ui_q = queue.Queue()
         self.running = False
@@ -1491,6 +1549,10 @@ class App:
                 self.overlay.clear()
                 self.overlay.set_text(self.last_mt, self.last_text)
         self.logline("%s：%s" % (self._sw_labels.get(key, key), "开" if val else "关"))
+
+    def _frame_drag(self, on):
+        """拖边框时先别抓屏：把 CPU 全留给拖动，松手立刻接着跑"""
+        self._drag_pause = bool(on)
 
     def _frame_commit(self, region):
         """拖完边框松手：记住新区域；正在跑就按新区域继续，不中断翻译"""
@@ -1734,6 +1796,12 @@ class App:
                     time.sleep(0.4)
                     continue
                 too_big_warned = False
+
+                # 正在拖边框：不抓屏不识别，鼠标才跟手
+                if self._drag_pause:
+                    hb("拖边框，暂停识别")
+                    time.sleep(0.04)
+                    continue
 
                 try:
                     shot = sct.grab(mon)
@@ -2090,6 +2158,8 @@ if __name__ == "__main__":
             w("EXC:\n" + traceback.format_exc())
         sys.exit(0)
     App().run()
+
+
 
 
 
