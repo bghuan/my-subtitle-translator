@@ -559,16 +559,20 @@ class RegionFrame:
     所以鼠标是跟手的。
     """
 
-    def __init__(self, master, on_commit=None, on_drag=None, on_right=None):
+    def __init__(self, master, on_commit=None, on_drag=None, on_right=None,
+                 on_right_double=None):
         self.master = master
         self.on_commit = on_commit
         self.on_drag = on_drag
         self.on_right = on_right
+        self.on_right_double = on_right_double
         self.rect = None
         self._vis = False
         self._drag = None
         self._job = None                    # 合并鼠标事件的定时器
         self._pend = None
+        self._right_job = None              # 右键单击延时（用来区分双击）
+        self._right_t = 0.0
         self._mapped = {}
         self._line = {}
         self._grab = {}
@@ -730,7 +734,24 @@ class RegionFrame:
             pass
 
     def _right(self, e):
-        """框选区右键：开始/停止翻译（由主程序决定开还是关）"""
+        """右键：单击 = 开始/停止翻译；连点两下（0.45 秒内）= 退出程序。
+        单击先压 0.23 秒再看有没有第二下，避免退出前先把翻译开了又关。"""
+        now = time.time()
+        if self._right_job:
+            try:
+                self.master.after_cancel(self._right_job)
+            except Exception:
+                pass
+            self._right_job = None
+            if now - self._right_t <= 0.45:
+                if self.on_right_double:
+                    self.on_right_double()
+                return
+        self._right_t = now
+        self._right_job = self.master.after(230, self._right_once)
+
+    def _right_once(self):
+        self._right_job = None
         if self.on_right:
             self.on_right()
 
@@ -1389,7 +1410,8 @@ class App:
         self.overlay = Overlay(self.root)
         self._drag_pause = False          # 拖边框期间暂停抓屏识别
         self.frame_border = RegionFrame(self.root, self._frame_commit, on_drag=self._frame_drag,
-                                        on_right=self._frame_right)
+                                        on_right=self._frame_right,
+                                        on_right_double=self._frame_right_double)
         self._region_ver = 0
         self.ui_q = queue.Queue()
         self.running = False
@@ -1570,6 +1592,33 @@ class App:
         else:
             self.start()
             self.logline("右键框选区：开始翻译")
+
+    def _frame_right_double(self):
+        """连点两下右键 = 退出程序：先收干净浮窗和线程，再关窗口"""
+        self.logline("右键双击：准备退出程序…")
+        self.running = False
+        for fn in (self.frame_border.hide, self.overlay.hide, self._cancel_hide):
+            try:
+                fn()
+            except Exception:
+                pass
+        if self.dubber:
+            try:
+                self.dubber.stop()
+            except Exception:
+                pass
+        self.root.after(90, self._quit)
+
+    def _quit(self):
+        try:
+            self.frame_border.hide()
+            self.overlay.hide()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def _frame_drag(self, on):
         """拖边框时先别抓屏：把 CPU 全留给拖动，松手立刻接着跑"""
@@ -2179,6 +2228,7 @@ if __name__ == "__main__":
             w("EXC:\n" + traceback.format_exc())
         sys.exit(0)
     App().run()
+
 
 
 
