@@ -20,6 +20,7 @@
 import asyncio
 import ctypes
 import ctypes.wintypes as wt
+import difflib
 import hashlib
 import json
 import os
@@ -98,6 +99,11 @@ DEFAULTS = {
     "min_width": 500,          # 字幕块最小宽度：空字幕也能拖、悬浮底板有足够宽度
     "hover_plate": True,       # 鼠标悬浮时显示底板
     "hover_alpha": 0.5,        # 悬浮底板的不透明度
+    "settle_runs": 2,          # 同一句连续认到几次才翻（长句逐字浮现/分两段认时不再乱跳）
+    "settle_cap": 1.2,         # 最多等这句"定下来"多久，到点照样翻，绝不死等
+    "grow_hold": 0.5,          # 这句话还在"长"（每次都比上次多几个字）时，安静这么久才翻
+    "same_ratio": 0.88,        # 长句(≥10字)容忍 OCR 抖动的相似度阈值，达到就不再重翻
+    "frame_on": True,          # 屏幕上给框选区域画一圈淡蓝边框（可拖可缩放）
     "topmost": True,           # 主控窗口是否置顶（按钮可切换，字幕条始终置顶）
     "layout_v": 3,             # 布局版本号，升级时用于作废旧位置
     "poll_fps": 12,            # 有字幕变动时的抓屏频率
@@ -147,6 +153,28 @@ if int(CFG.get("layout_v") or 1) < 3:
 def norm_text(s):
     """只去首尾空白：整句必须完全一致才算命中，不做任何改写"""
     return (s or "").strip()
+
+
+_PUNCT = "，。！？、；：,.!?;:…—－-·\"'“”‘’()（）《》〈〉【】[]{}<>~～/\\|"
+
+
+def loose_text(s):
+    """只用于"这两帧是不是同一句"的粗判：去掉空白和标点，光看字。
+
+    OCR 对同一行字的标点/空格经常抖（一会儿带句号一会儿不带），
+    拿它当新句子就会把同一句反复重翻，屏幕上译文乱跳；跟本地库命中判据无关。
+    """
+    return "".join(ch for ch in (s or "") if (not ch.isspace()) and (ch not in _PUNCT))
+
+
+def similar_text(a, b, ratio=0.88):
+    """粗判两句是不是同一句（长句专用）：长度接近且字基本一样，就当成同一句。
+
+    只用来决定"要不要重翻"，不影响本地库的整句严格匹配。
+    """
+    if not a or not b or abs(len(a) - len(b)) > 2:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= ratio
 
 
 class Memo:
@@ -509,6 +537,132 @@ class Selector(tk.Toplevel):
     def _finish(self, region):
         self.destroy()
         self.on_done(region)
+
+
+# ---------------------------------------------------------------- 区域边框
+REGION_BLUE = "#4dabf7"
+REGION_EDGE = 8            # 边框粗细
+REGION_GRIP = 18           # 四角抓手大小
+
+
+class RegionFrame:
+    """给框选区域画一圈淡蓝边框（和 Android 版一致）。
+
+    * 拖四条边框 = 整块平移
+    * 拖四个角   = 改大小（最小 160×40）
+    * 边框只占边缘几像素，中间完全点穿：看视频、点播放都不受影响
+    """
+
+    def __init__(self, master, on_commit=None):
+        self.master = master
+        self.on_commit = on_commit
+        self.rect = None
+        self._vis = False
+        self._drag = None
+        self._parts = {}
+        for role in ("top", "bottom", "left", "right", "nw", "ne", "sw", "se"):
+            w = tk.Toplevel(master)
+            w.overrideredirect(True)
+            w.configure(bg=REGION_BLUE, bd=0, highlightthickness=0)
+            for opt, val in (("-topmost", True), ("-toolwindow", True)):
+                try:
+                    w.attributes(opt, val)
+                except Exception:
+                    pass
+            w.configure(cursor={
+                "top": "fleur", "bottom": "fleur", "left": "fleur", "right": "fleur",
+                "nw": "size_nw_se", "se": "size_nw_se",
+                "ne": "size_ne_sw", "sw": "size_ne_sw",
+            }[role])
+            w.bind("<ButtonPress-1>", lambda e, r=role: self._press(e, r))
+            w.bind("<B1-Motion>", self._motion)
+            w.bind("<ButtonRelease-1>", self._release)
+            self._parts[role] = w
+        self.hide()
+
+    # ---- 显示
+    def set_region(self, region, show=True):
+        self.rect = [int(v) for v in region] if region else None
+        self._vis = bool(show and self.rect)
+        self._layout()
+
+    def show(self):
+        if self.rect:
+            self._vis = True
+            self._layout()
+
+    def hide(self):
+        self._vis = False
+        for w in self._parts.values():
+            try:
+                w.withdraw()
+            except Exception:
+                pass
+
+    def _layout(self):
+        if not self.rect:
+            return
+        x, y, w, h = self.rect
+        e, g = REGION_EDGE, REGION_GRIP
+        boxes = {
+            "top": (x + g // 2, y - e // 2, max(1, w - g), e),
+            "bottom": (x + g // 2, y + h - e // 2, max(1, w - g), e),
+            "left": (x - e // 2, y + g // 2, e, max(1, h - g)),
+            "right": (x + w - e // 2, y + g // 2, e, max(1, h - g)),
+            "nw": (x - e // 2, y - e // 2, g, g),
+            "ne": (x + w - g + e // 2, y - e // 2, g, g),
+            "sw": (x - e // 2, y + h - g + e // 2, g, g),
+            "se": (x + w - g + e // 2, y + h - g + e // 2, g, g),
+        }
+        for role, win in self._parts.items():
+            bx, by, bw, bh = boxes[role]
+            try:
+                if self._vis:
+                    win.geometry("%dx%d+%d+%d" % (bw, bh, bx, by))
+                    win.deiconify()
+                    win.lift()
+                else:
+                    win.withdraw()
+            except Exception:
+                pass
+
+    # ---- 拖动
+    def _press(self, e, role):
+        if self.rect:
+            self._drag = (role, e.x_root, e.y_root, list(self.rect))
+
+    def _motion(self, e):
+        if not self._drag:
+            return
+        role, sx, sy, r0 = self._drag
+        dx, dy = e.x_root - sx, e.y_root - sy
+        x, y, w, h = r0
+        right, bottom = x + w, y + h
+        if role in ("top", "bottom", "left", "right"):
+            sw = self.master.winfo_screenwidth()
+            sh = self.master.winfo_screenheight()
+            x = max(-w + 100, min(sw - 100, x + dx))
+            y = max(-h + 40, min(sh - 40, y + dy))
+        else:
+            mnw, mnh = 160, 40
+            if "w" in role:
+                x = min(right - mnw, x + dx)
+            if "e" in role:
+                right = max(x + mnw, right + dx)
+            if "n" in role:
+                y = min(bottom - mnh, y + dy)
+            if "s" in role:
+                bottom = max(y + mnh, bottom + dy)
+            w, h = right - x, bottom - y
+        self.rect = [int(x), int(y), int(max(1, w)), int(max(1, h))]
+        self._layout()
+
+    def _release(self, e):
+        if not self._drag:
+            return
+        self._drag = None
+        if self.on_commit and self.rect:
+            self.on_commit(list(self.rect))
 
 
 # ---------------------------------------------------------------- 悬浮字幕
@@ -1097,6 +1251,8 @@ class App:
 
         self.translator = Translator()
         self.overlay = Overlay(self.root)
+        self.frame_border = RegionFrame(self.root, self._frame_commit)
+        self._region_ver = 0
         self.ui_q = queue.Queue()
         self.running = False
         self.thread = None
@@ -1115,6 +1271,8 @@ class App:
         self.dubber = (Dubber(on_log=lambda s: self.ui_q.put(("log", s)))
                        if CFG.get("dub") else None)
         self._build_ui()
+        if CFG["region"]:
+            self.frame_border.set_region(CFG["region"], show=bool(CFG.get("frame_on", True)))
         self.root.after(80, self._pump)
         # 上次框过的地方直接沿用：开机即识别即翻译
         if CFG["region"] and API_KEY:
@@ -1148,6 +1306,9 @@ class App:
         tk.Button(row2, text="字号+", command=lambda: self.zoom(2), width=7).pack(side="left", padx=6)
         tk.Button(row2, text="字号-", command=lambda: self.zoom(-2), width=7).pack(side="left",
                                                                                  padx=(6, 0))
+        self.btn_frame = tk.Button(row2, text=self._frame_label(), command=self.toggle_frame,
+                                   width=8)
+        self.btn_frame.pack(side="left", padx=6)
         self.btn_top = tk.Button(row2, text=self._topmost_label(), command=self.toggle_topmost,
                                  width=8)
         self.btn_top.pack(side="right")
@@ -1179,6 +1340,34 @@ class App:
         self.btn_top.configure(text=self._topmost_label())
         save_cfg()
         self.logline("主控窗口%s（字幕条仍然始终置顶）" % ("置顶" if on else "取消置顶"))
+
+    def _frame_label(self):
+        return "边框：开" if CFG.get("frame_on", True) else "边框：关"
+
+    def toggle_frame(self):
+        """屏幕上的淡蓝区域边框显示/隐藏；拖边框移动、拖四角缩放"""
+        on = not bool(CFG.get("frame_on", True))
+        CFG["frame_on"] = on
+        save_cfg()
+        if on:
+            self.frame_border.set_region(CFG["region"], show=True)
+        else:
+            self.frame_border.hide()
+        self.btn_frame.configure(text=self._frame_label())
+        self.logline("区域边框%s（拖边框=移动，拖四角=缩放）" % ("已显示" if on else "已隐藏"))
+
+    def _frame_commit(self, region):
+        """拖完边框松手：记住新区域；正在跑就按新区域继续，不中断翻译"""
+        old = CFG.get("region")
+        region = [int(v) for v in region]
+        if old and [int(v) for v in old] == region:
+            return
+        CFG["region"] = region
+        save_cfg()
+        self._region_ver += 1          # 通知 worker 换成新区域
+        self._refresh_region_label()
+        self.logline("区域调整为 %s（%d×%d）" % (region, region[2], region[3]))
+        self.overlay.position()
 
     def _refresh_region_label(self):
         r = CFG["region"]
@@ -1257,16 +1446,20 @@ class App:
     def pick_region(self):
         if self.running:
             self.stop()
+        self.frame_border.hide()            # 全屏变暗框选时先把边框收起来，免得晃眼
         self.root.withdraw()
         self.root.after(120, lambda: Selector(self.root, self._region_done))
 
     def _region_done(self, region):
         self.root.deiconify()
         if not region:
+            self.frame_border.set_region(CFG["region"], show=bool(CFG.get("frame_on", True)))
             self.logline("已取消框选")
             return
         CFG["region"] = region
         save_cfg()                          # 位置不动：重新框选不搬字幕条
+        self._region_ver += 1
+        self.frame_border.set_region(region, show=bool(CFG.get("frame_on", True)))
         self._refresh_region_label()
         self.overlay.position()             # 只做"别压住新区域"的检查，位置本来就不变
         self.overlay.show()                 # 框过区域了，块就露出来（空字幕也一样能拖）
@@ -1370,6 +1563,9 @@ class App:
         shown_ts, shown_dur = 0.0, 0.0
         req_times = []
         too_big_warned = False
+        seen_ver = self._region_ver
+        # 生长门：同一句要在两次识别里长得一模一样才翻（长句逐字浮现时不乱翻）
+        pend_norm, pend_text, pend_runs, pend_t0, pend_touched = "", "", 0, 0.0, 0.0
 
         def hb(state, **kw):
             self.hb["state"] = state
@@ -1380,6 +1576,17 @@ class App:
         with mss.mss() as sct:
             while self.running:
                 t_loop = time.perf_counter()
+
+                # 边框被拖过 → 直接换新区域接着跑，不重启、不断流
+                if self._region_ver != seen_ver:
+                    seen_ver = self._region_ver
+                    r = CFG["region"]
+                    mon.update({"left": r[0], "top": r[1],
+                                "width": max(8, r[2]), "height": max(6, r[3])})
+                    region_px = mon["width"] * mon["height"]
+                    last_hash = last_proc_hash = None
+                    too_big_warned = False
+                    hb("区域已更新 %d×%d" % (mon["width"], mon["height"]))
 
                 # 闸门 1：框选区域过大，连 OCR 都不做
                 if region_px > CFG["max_region_px"] or mon["height"] > CFG["max_region_h"]:
@@ -1470,8 +1677,53 @@ class App:
 
                 # "同一句"只认整句完全一致：像 0.9 相似度那种模糊判定会把
                 # "你别走" 和 "你别走了" 当成一句，新字幕就一直不翻
-                if norm_text(text) == norm_text(last_ocr_text):
+                if loose_text(text) == loose_text(last_ocr_text):
                     hb("同一句，跳过", text=text)
+                    continue
+
+                # 长句容忍一点点 OCR 抖动：字差不多、长度几乎一样，就不再重翻。
+                # 短句（<10 字）不适用——"你别走"/"你别走了"这种必须照常翻。
+                lt = loose_text(text)
+                lt_last = loose_text(last_ocr_text)
+                if (len(lt) >= 10 and similar_text(lt, lt_last,
+                                                   float(CFG.get("same_ratio", 0.88)))):
+                    hb("同一句（长句容许识别抖动），跳过", text=text)
+                    continue
+
+                # ---- 生长门：一句长字幕"一字一字"长出来（逐字浮现、OCR 分两段认）时，
+                #      每长一点就翻一次会让同一个译文反复改。判断办法：
+                #      * 新文本是旧文本的"延长/截短"（前缀关系） → 认定还在长，先不动；
+                #        等它安静 grow_hold 秒再翻
+                #      * 完全换了另一句 → 只要连续认到 settle_runs 次就翻（延迟就一两帧）
+                #      * 一直长就一直等，但从这一串开始算最多 settle_cap 秒，到点照样翻
+                nt = loose_text(text)
+                now = time.time()
+                grow = bool(pend_norm) and (nt.startswith(pend_norm)
+                                            or pend_norm.startswith(nt))
+                if nt != pend_norm:
+                    if grow:
+                        pend_norm, pend_text, pend_runs, pend_touched = nt, text, 1, now
+                    elif (len(nt) >= 10 and similar_text(nt, pend_norm,
+                                                         float(CFG.get("same_ratio", 0.88)))):
+                        # 同一句的 OCR 抖动（换了个别字）：还算同一串，不重新起算
+                        pend_norm, pend_text = nt, text
+                        pend_runs += 1
+                        pend_touched = now
+                    else:
+                        pend_norm, pend_text, pend_runs = nt, text, 1
+                        pend_t0 = pend_touched = now
+                else:
+                    pend_text = text
+                    pend_runs += 1
+                cap = float(CFG.get("settle_cap", 1.2))
+                if grow:
+                    wait = (now - pend_touched < float(CFG.get("grow_hold", 0.5))
+                            and now - pend_t0 < cap)
+                else:
+                    wait = (pend_runs < int(CFG.get("settle_runs", 2))
+                            and now - pend_t0 < cap)
+                if wait:
+                    hb("等这句定下来（第 %d 次）" % pend_runs, text=text)
                     continue
 
                 # ---- 闸门 3：请求太密（10 秒内次数上限）
@@ -1500,6 +1752,9 @@ class App:
                 if res["ok"]:
                     last_ocr_text = text
                     fails.pop(text, None)
+                    # 翻过的这一版重新作为生长门的起点：后面再长出新内容也会从这时起算
+                    pend_norm, pend_text, pend_runs = nt, text, 1
+                    pend_t0 = pend_touched = time.time()
                     total = (time.perf_counter() - t_loop) * 1000
                     shown_ts = time.time()
                     # 时长只是"参考"，设上限：旧译文不许长期占屏
@@ -1684,3 +1939,4 @@ if __name__ == "__main__":
             w("EXC:\n" + traceback.format_exc())
         sys.exit(0)
     App().run()
+
