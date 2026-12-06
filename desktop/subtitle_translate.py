@@ -559,10 +559,11 @@ class RegionFrame:
     所以鼠标是跟手的。
     """
 
-    def __init__(self, master, on_commit=None, on_drag=None):
+    def __init__(self, master, on_commit=None, on_drag=None, on_right=None):
         self.master = master
         self.on_commit = on_commit
         self.on_drag = on_drag
+        self.on_right = on_right
         self.rect = None
         self._vis = False
         self._drag = None
@@ -578,6 +579,7 @@ class RegionFrame:
             grab.bind("<B1-Motion>", self._motion)
             grab.bind("<ButtonRelease-1>", self._release)
             grab.bind("<Motion>", lambda e, r=role: self._hover(e, r))
+            grab.bind("<Button-3>", self._right)
             self._line[role] = line
             self._grab[role] = grab
         # 区域内部：按住就整块搬（层在四边之下，边和角优先）
@@ -585,6 +587,7 @@ class RegionFrame:
         self._inside.bind("<ButtonPress-1>", lambda e: self._press(e, "inside"))
         self._inside.bind("<B1-Motion>", self._motion)
         self._inside.bind("<ButtonRelease-1>", self._release)
+        self._inside.bind("<Button-3>", self._right)
         self.hide()
 
     def _win(self, color, alpha, cursor="fleur"):
@@ -725,6 +728,11 @@ class RegionFrame:
             self._grab[role].configure(cursor=self._role_cursor(role, corner if is_corner else None))
         except Exception:
             pass
+
+    def _right(self, e):
+        """框选区右键：开始/停止翻译（由主程序决定开还是关）"""
+        if self.on_right:
+            self.on_right()
 
     def _press(self, e, role):
         if not self.rect:
@@ -1380,7 +1388,8 @@ class App:
         self.translator = Translator()
         self.overlay = Overlay(self.root)
         self._drag_pause = False          # 拖边框期间暂停抓屏识别
-        self.frame_border = RegionFrame(self.root, self._frame_commit, on_drag=self._frame_drag)
+        self.frame_border = RegionFrame(self.root, self._frame_commit, on_drag=self._frame_drag,
+                                        on_right=self._frame_right)
         self._region_ver = 0
         self.ui_q = queue.Queue()
         self.running = False
@@ -1549,6 +1558,18 @@ class App:
                 self.overlay.clear()
                 self.overlay.set_text(self.last_mt, self.last_text)
         self.logline("%s：%s" % (self._sw_labels.get(key, key), "开" if val else "关"))
+
+    def _frame_right(self):
+        """屏幕上右键框选区：没在翻译就开始，正在翻译就停"""
+        if not CFG["region"]:
+            self.logline("还没框选区域，先在面板上点「框选区域」")
+            return
+        if self.running:
+            self.stop()
+            self.logline("右键框选区：已停止翻译")
+        else:
+            self.start()
+            self.logline("右键框选区：开始翻译")
 
     def _frame_drag(self, on):
         """拖边框时先别抓屏：把 CPU 全留给拖动，松手立刻接着跑"""
@@ -2158,6 +2179,7 @@ if __name__ == "__main__":
             w("EXC:\n" + traceback.format_exc())
         sys.exit(0)
     App().run()
+
 
 
 
