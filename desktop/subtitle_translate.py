@@ -31,6 +31,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+from tkinter import ttk
 import urllib.error
 import urllib.request
 
@@ -275,6 +276,168 @@ class Memo:
                 self.conn.commit()
             except Exception:
                 pass
+
+
+class MemoViewer(tk.Toplevel):
+    """本地翻译库查看器：搜原文/译文、按语言筛、列表看命中与时长、选中看全文并能复制"""
+
+    PAGE = 800                      # 一次最多列这么多条，免得卡
+
+    def __init__(self, master, path):
+        tk.Toplevel.__init__(self, master)
+        self.path = path
+        self.lang = "全部"
+        self._rows = []
+        self.title("本地翻译库 · " + os.path.basename(path))
+        self.configure(bg="#14181f")
+        self.minsize(820, 500)
+        self.geometry("1040x600")
+        self.bind("<Escape>", lambda e: self.destroy())
+        try:
+            self.attributes("-topmost", True)     # 压在视频上面，看得清
+        except Exception:
+            pass
+        self._build()
+        self.reload()
+
+    def _build(self):
+        bg, fg = "#14181f", "#e6edf3"
+        bar = tk.Frame(self, bg=bg)
+        bar.pack(fill="x", padx=10, pady=(10, 4))
+        tk.Label(bar, text="搜索", bg=bg, fg="#8b949e",
+                 font=("Microsoft YaHei", 9)).pack(side="left")
+        self.kw = tk.Entry(bar, width=34, bg="#0e1116", fg=fg, insertbackground=fg, bd=0,
+                           font=("Microsoft YaHei", 10))
+        self.kw.pack(side="left", padx=6, ipady=3)
+        self.kw.bind("<Return>", lambda e: self.reload())
+        tk.Button(bar, text="搜索 / 刷新", command=self.reload).pack(side="left", padx=4)
+        self.lbl = tk.Label(bar, text="", bg=bg, fg="#8b949e",
+                            font=("Microsoft YaHei", 9), anchor="w")
+        self.lbl.pack(side="left", padx=10)
+
+        row = tk.Frame(self, bg=bg)
+        row.pack(fill="x", padx=10, pady=(0, 2))
+        self._lang_btns = {}
+        for key, text in (("全部", "全部"), ("Chinese", "中文"), ("English", "英文")):
+            b = tk.Button(row, text=text, width=6, bd=0, command=lambda k=key: self._set_lang(k))
+            b.pack(side="left", padx=(0, 6))
+            self._lang_btns[key] = b
+        tk.Button(row, text="复制选中（原文+译文）", bd=0,
+                  command=self._copy).pack(side="right", padx=6)
+        self._paint_lang()
+
+        body = tk.Frame(self, bg=bg)
+        body.pack(fill="both", expand=True, padx=10, pady=(6, 4))
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("Tm.Treeview", background="#0e1116", fieldbackground="#0e1116",
+                        foreground="#e6edf3", rowheight=24, borderwidth=0)
+        style.configure("Tm.Treeview.Heading", background="#1b222c", foreground="#c9d1d9",
+                        borderwidth=0, relief="flat")
+        style.map("Tm.Treeview", background=[("selected", "#264f78")],
+                  foreground=[("selected", "#ffffff")])
+        cols = ("src", "mt", "lang", "hits", "dur", "upd")
+        self.tree = ttk.Treeview(body, columns=cols, show="headings", style="Tm.Treeview")
+        heads = {"src": ("原字幕", 340), "mt": ("译文（缅语）", 340), "lang": ("语言", 62),
+                 "hits": ("命中", 52), "dur": ("原时长", 66), "upd": ("更新时间", 120)}
+        for c in cols:
+            self.tree.heading(c, text=heads[c][0])
+            self.tree.column(c, width=heads[c][1], minwidth=40,
+                             anchor="center" if c in ("lang", "hits", "dur", "upd") else "w",
+                             stretch=c in ("src", "mt"))
+        sb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        self.detail = tk.Text(self, height=4, bg="#0e1116", fg="#c9d1d9", bd=0, wrap="word",
+                              font=("Microsoft YaHei", 9), padx=8, pady=6)
+        self.detail.pack(fill="x", padx=10, pady=(0, 10))
+        self.detail.configure(state="disabled")
+
+    def _paint_lang(self):
+        for key, b in self._lang_btns.items():
+            on = key == self.lang
+            b.configure(bg="#264f78" if on else "#1b222c", fg="#ffffff" if on else "#9da7b3",
+                        activebackground="#264f78", activeforeground="#ffffff")
+
+    def _set_lang(self, key):
+        self.lang = key
+        self._paint_lang()
+        self.reload()
+
+    def reload(self):
+        kw = self.kw.get().strip()
+        q = "SELECT lang, source, target, hits, dur, updated FROM tm"
+        args, where = [], []
+        if self.lang != "全部":
+            where.append("lang=?")
+            args.append(self.lang)
+        if kw:
+            where.append("(source LIKE ? OR target LIKE ?)")
+            args += ["%" + kw + "%", "%" + kw + "%"]
+        if where:
+            q += " WHERE " + " AND ".join(where)
+        q += " ORDER BY updated DESC LIMIT %d" % self.PAGE
+        total, rows = 0, []
+        err = None
+        try:
+            conn = sqlite3.connect(self.path)
+            total = conn.execute("SELECT COUNT(*) FROM tm").fetchone()[0]
+            rows = conn.execute(q, args).fetchall()
+            conn.close()
+        except Exception as e:
+            err = e
+        self.tree.delete(*self.tree.get_children())
+        self._rows = rows
+        for i, (lang, src, mt, hits, dur, upd) in enumerate(rows):
+            self.tree.insert("", "end", iid=str(i), values=(
+                src.replace("\n", " "), (mt or "").replace("\n", " "),
+                "中文" if lang == "Chinese" else ("英文" if lang == "English" else lang),
+                hits, ("%.1fs" % dur) if dur else "-",
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(upd or 0))))
+        if err:
+            self.lbl.configure(text="打不开库：%s（%s）" % (err, os.path.basename(self.path)))
+        elif kw or self.lang != "全部":
+            self.lbl.configure(text="匹配 %d 条（全库共 %d 条）" % (len(rows), total))
+        else:
+            self.lbl.configure(text="全库共 %d 条，列出最近 %d 条" % (total, len(rows)))
+        self._fill_detail(None)
+
+    def _on_select(self, _e=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        self._fill_detail(int(sel[0]))
+
+    def _fill_detail(self, idx):
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        if idx is not None and 0 <= idx < len(self._rows):
+            lang, src, mt, hits, dur, upd = self._rows[idx]
+            self.detail.insert("end", "原文（%s）：%s\n译文：%s\n命中 %d 次 · 原字幕时长 %s · 更新 %s"
+                               % ("中文" if lang == "Chinese" else "英文", src, mt, hits,
+                                  ("%.2fs" % dur) if dur else "未记录",
+                                  time.strftime("%Y-%m-%d %H:%M:%S",
+                                                time.localtime(upd or 0))))
+        else:
+            self.detail.insert("end", "点一行看这条的完整原文和译文")
+        self.detail.configure(state="disabled")
+
+    def _copy(self):
+        idx = None
+        sel = self.tree.selection()
+        if sel:
+            idx = int(sel[0])
+        if idx is None or not (0 <= idx < len(self._rows)):
+            return
+        lang, src, mt = self._rows[idx][:3]
+        self.clipboard_clear()
+        self.clipboard_append("%s\n%s" % (src, mt))
 
 
 # ---------------------------------------------------------------- 翻译引擎
@@ -1468,6 +1631,8 @@ class App:
         tk.Button(row2, text="字号+", command=lambda: self.zoom(2), width=7).pack(side="left", padx=6)
         tk.Button(row2, text="字号-", command=lambda: self.zoom(-2), width=7).pack(side="left",
                                                                                  padx=(6, 0))
+        tk.Button(row2, text="本地库", command=self.open_memo, width=9).pack(side="left",
+                                                                            padx=(6, 0))
 
         # 所有布尔开关都做成勾选框：点一下立刻生效，并写进 subtitle_config.json
         self._sw_vars, self._sw_labels = {}, {}
@@ -1580,6 +1745,22 @@ class App:
                 self.overlay.clear()
                 self.overlay.set_text(self.last_mt, self.last_text)
         self.logline("%s：%s" % (self._sw_labels.get(key, key), "开" if val else "关"))
+
+    def open_memo(self):
+        """查看本地翻译库：搜原文/译文、看命中和时长、复制"""
+        path = os.path.join(HERE, CFG.get("tm_db") or "tm.db")
+        win = getattr(self, "_memo_win", None)
+        try:
+            alive = win is not None and win.winfo_exists()
+        except Exception:
+            alive = False
+        if alive:
+            win.reload()
+            win.deiconify()
+            win.lift()
+            return
+        self._memo_win = MemoViewer(self.root, path)
+        self.logline("打开本地库：%s" % os.path.basename(path))
 
     def _frame_right(self):
         """屏幕上右键框选区：没在翻译就开始，正在翻译就停"""
